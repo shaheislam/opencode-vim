@@ -12,7 +12,7 @@ import { EventSequenceTable } from "../event/sql.js"
 import { eq, sql } from "drizzle-orm"
 import { Global } from "@opencode/util/global"
 import { FSUtil } from "@opencode/util/fs-util"
-import { existsSync } from "node:fs"
+import { existsSync, statfsSync, statSync } from "node:fs"
 import path from "node:path"
 import type { Database as SQLiteDatabase } from "bun:sqlite"
 import { Agent } from "@opencode/schema/agent"
@@ -95,6 +95,7 @@ type RunResult = {
 
 type Options = {
   readonly nextDatabasePath?: string
+  readonly availableBytes?: (filename: string) => number
 }
 
 type MigrationState = { readonly phase: "sessions"; readonly cursor?: string } | { readonly phase: "completed" }
@@ -218,6 +219,7 @@ type NextMessage = {
 
 const lock = Semaphore.makeUnsafe(1)
 const MIGRATION_STATE_KEY = "migration.v1-v2"
+const REPORT_KEY = "migration.v1-v2.report"
 const EVENT_DELETE_BATCH_SIZE = 1_000
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const decodeMessage = Schema.decodeUnknownOption(SessionV1.Info)
@@ -229,9 +231,21 @@ export function transformSession(input: TransformInput): TransformResult {
   const messages = input.messages
     .map((row) => {
       const value = Option.getOrUndefined(decodeJson(row.data))
+      // Older assistant records used mode before V1 required a separate agent.
+      const legacy =
+        value &&
+        typeof value === "object" &&
+        "role" in value &&
+        value.role === "assistant" &&
+        !("agent" in value) &&
+        "mode" in value &&
+        typeof value.mode === "string" &&
+        value.mode.length > 0
+          ? { agent: value.mode }
+          : {}
       const decoded =
         value && typeof value === "object"
-          ? Option.getOrUndefined(decodeMessage({ ...value, id: row.id, sessionID: row.session_id }))
+          ? Option.getOrUndefined(decodeMessage({ ...value, ...legacy, id: row.id, sessionID: row.session_id }))
           : undefined
       if (decoded) return { row, value: decoded }
       warnings.push({ reason: "invalid-message", sessionID: input.session.id, messageID: row.id })
@@ -538,6 +552,12 @@ function updateProgress(progress: Progress) {
   if (runtimeState.status === "running") runtimeState = { status: "running", progress }
 }
 
+function diskSpace(filename: string) {
+  if (!filename) return Infinity // in-memory databases
+  const fs = statfsSync(filename)
+  return fs.bavail * fs.bsize
+}
+
 export function run(
   options: Options = {},
 ): Effect.Effect<RunResult, never, Database.Service | Global.Service | Project.Service | FSUtil.Service> {
@@ -548,6 +568,18 @@ export function run(
       const state = yield* readState(db)
       if (state?.phase === "completed") return { status: "completed" as const }
       if (!(yield* hasLegacySessions(db))) return { status: "completed" as const }
+      // Reserve room for WAL growth and the new projection before clearing V1 events.
+      const storage = yield* db.get<{ file: string; used: number }>(sql`
+        SELECT file, page_size * (page_count - freelist_count) AS used
+        FROM pragma_database_list, pragma_page_size, pragma_page_count, pragma_freelist_count WHERE name = 'main'`)
+      if (!storage) return yield* Effect.die(new Error("Missing migration storage details"))
+      const other = nextPath(options, global.data)
+      const required = 2 * (storage.used + (other && existsSync(other) ? statSync(other).size : 0)) + 64 * 1024 ** 2
+      const available = (options.availableBytes ?? diskSpace)(storage.file)
+      if (available < required)
+        return yield* Effect.die(
+          new Error(`Insufficient space for V1 migration: need ${required} bytes, have ${available}`),
+        )
       const now = Date.now()
       yield* db.run(sql`
           INSERT OR IGNORE INTO project (id, worktree, time_created, time_updated, time_active, sandboxes)
@@ -557,15 +589,21 @@ export function run(
         yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
+              let clearedEvents = 0
               while (true) {
                 yield* tx.run(sql`
                     DELETE FROM event
                     WHERE rowid IN (SELECT rowid FROM event LIMIT ${EVENT_DELETE_BATCH_SIZE})
                   `)
                 const deleted = (yield* tx.get<{ value: number }>(sql`SELECT changes() AS value`))?.value ?? 0
+                clearedEvents += deleted
                 if (deleted < EVENT_DELETE_BATCH_SIZE) break
                 yield* Effect.yieldNow
               }
+              yield* tx
+                .insert(KVTable)
+                .values({ key: REPORT_KEY, value: { clearedEvents, sessions: 0, messages: 0, warnings: 0 } })
+                .run()
               yield* tx
                 .insert(KVTable)
                 .values({ key: MIGRATION_STATE_KEY, value: { phase: "sessions" } })
@@ -698,6 +736,13 @@ export function run(
                 sql`SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ${next.id}`,
               )
               const transformed = transformSession({ session: next, messages: sourceMessages, parts: sourceParts })
+              // Advance counts and the cursor atomically, including across restarts.
+              yield* tx.run(sql`
+                UPDATE kv SET value = json_set(value,
+                  '$.sessions', json_extract(value, '$.sessions') + 1,
+                  '$.messages', json_extract(value, '$.messages') + ${transformed.messages.length},
+                  '$.warnings', json_extract(value, '$.warnings') + ${transformed.warnings.length}),
+                  time_updated = ${Date.now()} WHERE key = ${REPORT_KEY}`)
               yield* Effect.forEach(transformed.warnings, (warning) =>
                 Effect.logWarning("Skipped V1 migration row", warning),
               )

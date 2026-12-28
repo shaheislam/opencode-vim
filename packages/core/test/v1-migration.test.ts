@@ -134,6 +134,14 @@ const transform = (messages: V1Migration.SourceMessage[], parts: V1Migration.Sou
 }
 
 describe("V1Migration.transformSession", () => {
+  test("imports legacy assistant turns written before agent was required", () => {
+    const prompt = user("msg_000000000001aaaaaaaaaaaaaa")
+    const reply = assistant("msg_000000000002aaaaaaaaaaaaaa", prompt.id, { agent: undefined, mode: "plan" })
+    const result = transform([prompt, reply], [part("prt_1", reply.id, { type: "text", text: "Recovered" })])
+    expect(result.warnings).toEqual([])
+    expect(result.messages[1]?.data).toMatchObject({ agent: "plan", content: [{ type: "text", text: "Recovered" }] })
+  })
+
   test("maps ordinary user text, agents, ignored fields, order, and timestamps", () => {
     const message = user("msg_000000000001aaaaaaaaaaaaaa", {
       system: "discard",
@@ -913,6 +921,21 @@ describe("V1Migration database workflow", () => {
     )
   })
 
+  test("checks migration headroom before clearing any event", async () => {
+    await database(
+      Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        yield* db.run(sql`INSERT INTO event_sequence (aggregate_id, seq) VALUES ('stale', 1)`)
+        yield* db.run(sql`INSERT INTO event (id, aggregate_id, seq, created, type, data)
+          VALUES ('event_1', 'stale', 1, 1, 'session.renamed.1', '{}')`)
+        const result = yield* Effect.exit(V1Migration.run({ availableBytes: () => 0 }))
+        expect(result._tag).toBe("Failure")
+        expect(yield* db.get(sql`SELECT id FROM event`)).toEqual({ id: "event_1" })
+        expect(yield* V1Migration.status()).toEqual({ status: "required" })
+      }),
+    )
+  })
+
   test("yields while clearing stale events in batches", async () => {
     await database(
       Effect.gen(function* () {
@@ -938,6 +961,10 @@ describe("V1Migration database workflow", () => {
         expect(yielded).toBe(true)
         yield* Fiber.join(heartbeat)
         expect(yield* db.get<{ value: number }>(sql`SELECT COUNT(*) AS value FROM event`)).toEqual({ value: 0 })
+        expect(
+          yield* db.get(sql`SELECT json_extract(value, '$.clearedEvents') AS n
+          FROM kv WHERE key = 'migration.v1-v2.report'`),
+        ).toEqual({ n: 2500 })
       }),
     )
   })
@@ -1461,6 +1488,10 @@ describe("V1Migration database workflow", () => {
           { aggregate_id: "ses_subtask", seq: -1 },
         ])
         expect(yield* db.all(sql`SELECT id FROM session_message`)).toEqual([])
+        expect(
+          yield* db.get(sql`SELECT json_extract(value, '$.warnings') AS warnings
+          FROM kv WHERE key = 'migration.v1-v2.report'`),
+        ).toEqual({ warnings: 1 })
         expect(yield* V1Migration.status()).toEqual({ status: "completed" })
         expect(output.map((entry) => entry.message)).toContainEqual([
           "Skipped V1 migration row",
